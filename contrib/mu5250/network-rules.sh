@@ -31,6 +31,9 @@ owned_route_exists() {
 }
 
 stop_rules() {
+    if [ -f "$base/bin/ipv6-tcp-compat.sh" ]; then
+        /bin/sh "$base/bin/ipv6-tcp-compat.sh" stop || return 1
+    fi
     [ -f "$base/run/rules.owned" ] || return 0
     installed_iface=$(cat "$base/run/rules.interface") || return 1
     installed_families=$(cat "$base/run/rules.families") || return 1
@@ -224,5 +227,8 @@ if [ "$scope" = all ]; then
     ip6t -t mangle -I PREROUTING 1 -i "$iface" -j "$udp"
 fi
 printf '%s\n' "$scope" > "$base/run/rules.scope"
+if [ -f "$base/bin/ipv6-tcp-compat.sh" ]; then
+    /bin/sh "$base/bin/ipv6-tcp-compat.sh" start
+fi
 trap - EXIT HUP INT TERM
 echo "Installed application-owned LAN proxy rules: $scope"

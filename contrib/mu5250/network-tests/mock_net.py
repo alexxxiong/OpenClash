@@ -78,8 +78,10 @@ def main():
                         if network.version != family:
                             raise ValueError("wrong address family")
                 target = rule[rule.index("-j") + 1]
-                if target not in ("RETURN", "REDIRECT", "TPROXY", "MARK", "ACCEPT", "DROP") and target not in chains:
+                if target not in ("RETURN", "REDIRECT", "TPROXY", "MARK", "ACCEPT", "DROP", "CT") and target not in chains:
                     raise ValueError("target chain missing")
+                if target == "CT" and (table != "raw" or '--notrack' not in rule):
+                    raise AssertionError((table, rule))
                 if target == "MARK":
                     value, mask = rule[rule.index("--set-xmark") + 1].split("/")
                     assert 0 <= int(value, 0) <= 0xffffffff and 0 <= int(mask, 0) <= 0xffffffff

@@ -53,6 +53,14 @@ Outputs: `results.json`, the exact reviewed snapshot, generated `bin/` wrappers,
 and `work/<case>/state.json` plus `shell.log`. Nonzero exit means a requirement
 failed; findings are intentionally ordinary failing tests, not expected failures.
 
+Run `python contrib/mu5250/network-tests/test_ipv6_compat.py` for the separate IPv6
+TCP compatibility overlay. Its five cases evaluate raw-table UNTRACKED handling,
+TUN marking/routing, strict LAN/TUN forwarding, DNS/local/IPv4/UDP exclusions,
+idempotent cleanup, collisions, partial-attach rollback, failed-detach retry,
+and the main script's start/stop plus TPROXY transition. Results and the exact
+helper snapshot remain local. These mocks do not simulate firmware IPA offload;
+the connection-tracking interaction requires the separate real-device A/B checks.
+
 For focused reruns, supply case-name fragments as arguments. Results merge by
 name only when the source hash matches the prior run; a full run replaces results.
 

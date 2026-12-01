@@ -17,6 +17,7 @@
 | `core-ready.sh`, `start-enabled-core.sh` | 监听器 / TUN 就绪检测、有限开机重试 |
 | `finalize-config.rb`, `core-clock-guard.sh` | 应用端口、TUN、内部 NTP 与同步后清 DNS 缓存保护 |
 | `network-rules.sh` | 只拥有 `MU_OC_*` 链、路由表 7250、优先级 17250；覆盖 `br-lan` 的 Wi-Fi / USB 客户端 |
+| `ipv6-tcp-compat.sh` | 配套安装到 `/data/openclash/bin/`；在 all + TUN 模式下将非本地 IPv6 TCP 交给现有 TUN，避开固件连接跟踪兼容问题 |
 | `managed-plugin-update.sh` | 独立适配安装的整包插件及核心升级保护，分别安装到两个上游更新脚本的私有 overlay 路径 |
 | `diagnostic-proxy.lua` | 私有 `/usr/share/openclash/mu5250-diagnostic-proxy.lua`；仅为解锁 `check` 子进程设置现有 mixed-port 代理，本地控制器请求绕过代理 |
 | `managed-version.lua` | 私有 `/usr/share/openclash/mu5250-managed-version.lua`；从本应用部署清单读取插件版本，不写原厂包数据库 |
@@ -50,10 +51,19 @@ python contrib/mu5250/boot-tests/run_tests.py
 python contrib/mu5250/boot-tests/test_ubus_readiness.py
 python contrib/mu5250/clock-tests.py
 python contrib/mu5250/network-tests/run_tests.py
+python contrib/mu5250/network-tests/test_ipv6_compat.py
 git push origin codex/mu5250-integration
 ```
 
 测试支持 Linux Bash 或 Windows Git Bash；可用 `MU_OC_TEST_BASH` 指定启动 / 时钟测试的 Bash。它们用临时目录和网络命令模拟器，不连接设备、不写电脑或设备防火墙。
+
+### IPv6 TCP 兼容处理
+
+2026-12-02 实机对照中，同一 IPv6 下载在自动 REDIRECT 接管时多次只收到约 32–80 KB 后停顿，原生转发及显式代理可以完成。单纯改为 TUN 或缩小 MSS 仍失败；TUN 配合 raw 表 `CT --notrack` 则通过。证据定位到透明接管与连接跟踪的交互，尚未唯一确定是固件 IPA 还是内核连接跟踪的具体缺陷。
+
+`network-rules.sh` 与 `ipv6-tcp-compat.sh` 应配套维护。主脚本在网络接管启动/停止时调用兼容脚本；兼容脚本仅拥有 `MU_OC6_*` 链，不修改核心 YAML、节点、DNS 或原厂 UCI，也不重启核心。IPv4 和 UDP 保留原路径；IPv6 TCP 继续由现有核心执行原有分流。DNS、本机管理地址、ULA、链路本地和组播绕过兼容处理；转发放行仅限指定 LAN 与应用 TUN，不能接管 WAN 入站。在线切换时已有 IPv6 TCP 会话可能需要重新连接。
+
+已有 all + TUN 安装可单独运行 `/bin/sh /data/openclash/bin/ipv6-tcp-compat.sh start`，不必重新加载整个网络接管。回退先运行其 `stop`，再恢复先前主脚本并移除兼容脚本。真实启动时序、蜂窝前缀变化及长期稳定性仍须另行验收；离线测试不能代替这些检查。
 
 更新现有设备时：
 

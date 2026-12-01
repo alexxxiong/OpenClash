@@ -34,7 +34,7 @@ def bash_path(path):
 def seed():
     tables = {}
     for family in (4, 6):
-        for table in ("nat", "mangle", "filter"):
+        for table in ("raw", "nat", "mangle", "filter"):
             tables[f"{family}:{table}"] = {
                 "PREROUTING": [["-j", "FIRMWARE_PRE"]],
                 "FIRMWARE_PRE": [["-j", "RETURN"]],
@@ -81,7 +81,7 @@ class Lab:
     def save(self):
         self.state_file.write_text(json.dumps(self.state, indent=2), encoding="utf-8")
 
-    def run(self, action="start", iface=None, iface_exists=True, tun_exists=True):
+    def run(self, action="start", iface=None, iface_exists=True, tun_exists=True, script=None):
         self.save()
         env = os.environ.copy()
         env.update({"MU_OC_BASE": bash_path(self.base), "MOCK_STATE": str(self.state_file),
@@ -94,7 +94,7 @@ class Lab:
         if iface:
             env["MU_OC_LAN"] = iface
         completed = subprocess.run([str(BASH), "--noprofile", "--norc", "--posix", str(ROOT / "launcher.sh"),
-                                    bash_path(ROOT / "reviewed-network-rules.sh"), action],
+                                    bash_path(script or ROOT / "reviewed-network-rules.sh"), action],
                                    cwd=ROOT, env=env, capture_output=True, text=True, timeout=90)
         self.state = json.loads(self.state_file.read_text(encoding="utf-8"))
         with (self.folder / "shell.log").open("a", encoding="utf-8") as log:
@@ -170,6 +170,10 @@ def walk_chain(state, family, table, chain, packet):
             value, mask = rule[rule.index("--set-xmark") + 1].split("/")
             packet["mark"] = ((packet["mark"] & ~int(mask, 0)) ^ int(value, 0)) & 0xffffffff
             continue
+        if target == "CT":
+            assert table == "raw" and '--notrack' in rule, rule
+            packet['ctstate'] = 'UNTRACKED'
+            continue
         if target == "REDIRECT":
             return (target, int(rule[rule.index("--to-ports") + 1]))
         if target == "TPROXY":
@@ -242,7 +246,7 @@ def case(name):
     return decorator
 
 
-def main():
+def prepare():
     ROOT.mkdir(exist_ok=True)
     WORK.mkdir(exist_ok=True)
     (ROOT / "bin").mkdir(exist_ok=True)
@@ -265,6 +269,11 @@ def main():
         path.chmod(0o755)
     syntax = subprocess.run([str(BASH), "-n", str(ROOT / "reviewed-network-rules.sh")], capture_output=True, text=True)
     assert syntax.returncode == 0, syntax.stderr
+    return source, digest
+
+
+def main():
+    source, digest = prepare()
 
     @case("test-ip packet matrix, custom app ports, default br-lan")
     def packet_test_ip():
