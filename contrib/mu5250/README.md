@@ -1,6 +1,6 @@
 # MU5250 原厂系统独立 OpenClash 适配
 
-维护分支：`codex/mu5250-integration`。上游跟踪 `pickrui/OpenClash` 的 **dev**，不是默认 master。2026-11-15 已合并 `b3c27459fb083e17c549dd7f89473aedd1e67189`、OpenClash 0.48.014；实机为国行 MU5250 B27。
+维护分支：`codex/mu5250-integration`。上游跟踪 `pickrui/OpenClash` 的 **dev**，不是默认 master。2026-12-01 源码合并到 `8620645b8105f8cf03539a2ec57999dd672e37fa`、OpenClash 0.48.016；适配目标为国行 MU5250 B27。源码合并和离线测试不代表本次设备部署或重启验收。
 
 本目录保存已在原厂 OpenWrt 系统上运行的独立 LuCI/OpenClash 适配源码及离线测试。上游 LuCI 页面、订阅处理和 YAML 逻辑继续来自仓库主体；设备上的账号、密码、订阅、主机密钥、备份、日志和运行配置均不放入 Git。
 
@@ -63,6 +63,18 @@ git push origin codex/mu5250-integration
 5. 出现异常时恢复已保存的核心与配置。不能对原厂环境运行仓库主体的安装钩子或直接用网页整包升级替换适配。
 
 原固件保护要求：不改分区、USB composition、原厂 init.d/procd、firewall include 或系统服务 UCI；不停止启动屏障中的 ZTE 守护进程。改动 `/etc/rc.local` 后必须 `sh -n`，FOTA 更新可能清除其内容，应保留恢复资料。
+
+### 0.48.016 配套文件
+
+本次采用上游完整的核心 CLI 登录、设备注册和会话锁流程；控制器中的旧 Google 直接请求、随机数及重复辅助函数已删除。控制器、`luasrc/openclash.lua`、登录模板、`oix_login.js`、`common.js`、`oixcloud.js`、`md-render.min.js` 和翻译文件应一起部署，不要只替换冲突文件；其余上游变更也应按同一版本部署。
+
+- 新增 `/usr/share/openclash/openclash_backup.rb`，LuCI 的备份及恢复已改为调用它；需与 `luasrc/openclash.lua` 一起更新，并在设备核对 Ruby 的 `Dir.children`、`IO.copy_stream`、`File.flock` 和现有 tar/gzip/mktemp 能力。
+- `YAML.rb`、`ruby.sh`、订阅脚本 `openclash.sh` 及 `mu5250-upstream-init.sh` 使用同版文件；新版初始化库会调用 `cleanup_yaml_temps`，不能只更新库而保留旧 `ruby.sh`。
+- `openclash-service.sh` 为核心启动补充 `OIX_DEVICE_KEY_DIR=/etc/openclash`，与上游 CLI 和初始化库保持同一注册密钥目录。应替换 `/data/openclash/bin/openclash-service.sh`；注册身份和账号状态留在设备，不加入源码。
+- 上游初始化脚本仍仅安装为私有 `/usr/share/openclash/mu5250-upstream-init.sh`，私有 `/etc/init.d/openclash` 保持 `managed-init.sh` 包装器。服务包装器中 `apply_system_hosts` / `restore_system_hosts` 继续为空操作。
+- 暂存上游整套文件后仍需在私有 overlay 保留 `managed-plugin-update.sh` 对插件及核心更新入口的保护，并保留诊断模块和 `openclash_streaming_unlock.lua` 的接入。不要执行仓库安装钩子或用上游文件覆盖这些适配入口。
+
+新核心须支持上游 `oix` CLI 的登录/注册协议，且通过 MU5250 时钟修正审查和隔离验证。部署端仍须执行 Lua 模拟测试、Ruby 语法/运行能力检查及真实登录状态、订阅、节点选择和分流验证；这些设备检查不由本地源码测试代替。
 
 ## 解锁检测与 IP 查询
 

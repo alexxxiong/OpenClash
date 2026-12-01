@@ -25,6 +25,7 @@ DNSMASQ_CONF_DIR=${DNSMASQ_CONF_DIR%*/}
 CLASH="/etc/openclash/clash"
 CLASH_CONFIG="/etc/openclash"
 CRON_FILE="/etc/crontabs/root"
+OVERWRITE_CRON_FILE="/tmp/openclash_overwrite_cron"
 CACHE_PATH="/etc/openclash/cache.db"
 CUSTOM_DIR="/etc/openclash/custom"
 SYSTEM_HOSTS_FILE="$CUSTOM_DIR/openclash_custom_system_hosts.list"
@@ -159,7 +160,7 @@ add_subscribe_cron()
       fi
    else
       config_get "week" "$section" "config_update_week_time" "$(uci_get_config "config_update_week_time" || echo 0)"
-      config_get "hour" "$section" "auto_update_time" "$(uci_get_config "auto_update_time" || echo 1)"
+      config_get "hour" "$section" "auto_update_time" "$(uci_get_config "auto_update_time" || echo 0)"
       case "$week" in
          "*"|[0-6]) ;;
          *) week=0 ;;
@@ -179,6 +180,17 @@ add_subscribe_cron()
    fi
 }
 
+add_weekly_cron()
+{
+   local hour week
+   [ "$(uci_get_config "$1")" = 1 ] || return 0
+   hour=$(uci_get_config "${2}_day_time")
+   week=$(uci_get_config "${2}_week_time")
+   case "$hour" in [0-9]|[01][0-9]|2[0-3]) ;; *) hour=0 ;; esac
+   case "$week" in "*"|[0-6]) ;; *) week=1 ;; esac
+   cron_append "0 $hour * * $week $3 #openclash-cron-task"
+}
+
 add_cron()
 {
    touch "$CRON_FILE"
@@ -189,13 +201,16 @@ add_cron()
    config_load "openclash"
    config_foreach add_subscribe_cron "config_subscribe"
 
-   [ "$(uci_get_config "geo_auto_update")" -eq 1 ] && echo "0 $(uci_get_config "geo_update_day_time" || 1) * * $(uci_get_config "geo_update_week_time" || 0) /usr/share/openclash/openclash_geo.sh ipdb #openclash-cron-task" >> "$CRON_FILE"
-   [ "$(uci_get_config "geosite_auto_update")" -eq 1 ] && echo "0 $(uci_get_config "geosite_update_day_time" || 1) * * $(uci_get_config "geosite_update_week_time" || 0) /usr/share/openclash/openclash_geo.sh geosite #openclash-cron-task" >> "$CRON_FILE"
-   [ "$(uci_get_config "geoip_auto_update")" -eq 1 ] && echo "0 $(uci_get_config "geoip_update_day_time" || 1) * * $(uci_get_config "geoip_update_week_time" || 0) /usr/share/openclash/openclash_geo.sh geoip #openclash-cron-task" >> "$CRON_FILE"
-   [ "$(uci_get_config "geoasn_auto_update")" -eq 1 ] && echo "0 $(uci_get_config "geoasn_update_day_time" || 1) * * $(uci_get_config "geoasn_update_week_time" || 0) /usr/share/openclash/openclash_geo.sh geoasn #openclash-cron-task" >> "$CRON_FILE"
-   [ "$(uci_get_config "chnr_auto_update")" -eq 1 ] && echo "0 $(uci_get_config "chnr_update_day_time" || 1) * * $(uci_get_config "chnr_update_week_time" || 0) /usr/share/openclash/openclash_chnroute.sh #openclash-cron-task" >> "$CRON_FILE"
-   [ "$(uci_get_config "auto_restart")" -eq 1 ] && echo "0 $(uci_get_config "auto_restart_day_time" || 1) * * $(uci_get_config "auto_restart_week_time" || 0) /etc/init.d/openclash restart #openclash-cron-task" >> "$CRON_FILE"
+   add_weekly_cron geo_auto_update geo_update "/usr/share/openclash/openclash_geo.sh ipdb"
+   add_weekly_cron geosite_auto_update geosite_update "/usr/share/openclash/openclash_geo.sh geosite"
+   add_weekly_cron geoip_auto_update geoip_update "/usr/share/openclash/openclash_geo.sh geoip"
+   add_weekly_cron geoasn_auto_update geoasn_update "/usr/share/openclash/openclash_geo.sh geoasn"
+   add_weekly_cron chnr_auto_update chnr_update "/usr/share/openclash/openclash_chnroute.sh"
+   add_weekly_cron auto_restart auto_restart "/etc/init.d/openclash restart"
 
+   if [ -s "$OVERWRITE_CRON_FILE" ]; then
+      sed -n '/ #openclash-overwrite-download$/p' "$OVERWRITE_CRON_FILE" >> "$CRON_FILE"
+   fi
    config_foreach add_overwrite_cron "config_overwrite"
 
    crontab "$CRON_FILE"
@@ -208,6 +223,7 @@ del_cron()
    # restarting crond would cgroup-kill every running cron job, including the
    # caller of a cron triggered stop, crontab only makes crond reload the file
    crontab $CRON_FILE
+   rm -f "$OVERWRITE_CRON_FILE"
 } >/dev/null 2>&1
 
 save_dnsmasq_server() {
@@ -485,8 +501,11 @@ revert_dnsmasq()
    uci -q commit dhcp
    uci -q commit openclash
 
+   /etc/init.d/dnsmasq restart
+
    masq_port=$(uci -q get dhcp.@dnsmasq[0].port)
-   if [ "$(nslookup www.apple.com 127.0.0.1:${masq_port} >/dev/null 2>&1 || echo $?)" = "1" ]; then
+   [ -z "$masq_port" ] && masq_port="53"
+   if [ "$masq_port" != "0" ] && ! nslookup www.apple.com "127.0.0.1:${masq_port}" >/dev/null 2>&1; then
       resolv_file=$(uci -q get dhcp.@dnsmasq[0].resolvfile)
       [ -z "$resolv_file" ] && resolv_file="/tmp/resolv.conf.d/resolv.conf.auto"
       wan_dns=$(/usr/share/openclash/openclash_get_network.lua "dns")
@@ -513,9 +532,8 @@ nameserver 119.29.29.29
 nameserver 8.8.8.8
 EOF
       fi
+      /etc/init.d/dnsmasq reload
    fi
-
-   /etc/init.d/dnsmasq restart
 
 } >/dev/null 2>&1
 
@@ -1017,6 +1035,7 @@ start_run_core()
    procd_set_param env SAFE_PATHS=/usr/share/openclash:/etc/ssl
    procd_append_param env CLASH_AGE_SECRET_KEY="$SECRET_KEY"
    procd_append_param env OIX_TOKEN="$OIX_TOKEN"
+   procd_append_param env OIX_DEVICE_KEY_DIR=/etc/openclash
    procd_set_param command /bin/sh -c 'exec "$0" -d "$1" -f "$2" >> "$3" 2>&1' "$CLASH" "$CLASH_CONFIG" "$CONFIG_FILE" "$LOG_FILE"
    procd_set_param user "root"
    procd_set_param group "nogroup"
@@ -1034,8 +1053,9 @@ nft_ac_add()
       return
    fi
 
-   nft add element inet fw4 "$2" { "$1" }
-   [ -n "$3" ] && nft add element inet fw4 "$3" { "$1" }
+   local set="$2"
+   case "$1" in *:*) set="${3:-$2}" ;; esac
+   nft add element inet fw4 "$set" { "$1" }
 } >/dev/null 2>&1
 
 # Merge AC list values from the UCI config and the overwrite module (@overwrite[0]).
@@ -1052,8 +1072,9 @@ ac_add()
       return
    fi
 
-   ipset add "$2" "$1"
-   [ -n "$3" ] && ipset add "$3" "$1"
+   local set="$2"
+   case "$1" in *:*) set="${3:-$2}" ;; esac
+   ipset add "$set" "$1"
 } >/dev/null 2>&1
 
 wan_name_add()
@@ -1601,15 +1622,30 @@ firewall_lan_ac_traffic()
 set_firewall()
 {
 
-# Keep Docker bridge hooks scoped to IP families using UDP TProxy.
-if [ -e /proc/sys/net/bridge/bridge-nf-call-iptables ] && [ -z "$en_mode_tun" ] && [ "$enable_udp_proxy" -eq 1 ] && ip link show dev docker0 >/dev/null 2>&1; then
-   if ip link set dev docker0 type bridge nf_call_iptables 1 >/dev/null 2>&1; then
+# br_netfilter bridge hooks drop the socket TPROXY assigned, so proxied packets are
+# delivered locally by their original port (certificate error or connection timeout).
+# Disable them whenever TPROXY is in use; a bridge that still needs L2 iptables
+# filtering can opt in per bridge: ip link set dev <bridge> type bridge nf_call_iptables 1
+if [ -e /proc/sys/net/bridge/bridge-nf-call-iptables ] && [ -z "$en_mode_tun" ] && { [ "$enable_udp_proxy" -eq 1 ] || [ "$en_mode" = "fake-ip" ]; }; then
+   brnf_iptables="$(cat /proc/sys/net/bridge/bridge-nf-call-iptables 2>/dev/null)"
+   if [ "$brnf_iptables" != "0" ]; then
       printf '0\n' > /proc/sys/net/bridge/bridge-nf-call-iptables 2>/dev/null
+      if [ "$(cat /proc/sys/net/bridge/bridge-nf-call-iptables 2>/dev/null)" = "0" ]; then
+         LOG_WARN "br_netfilter: Set bridge-nf-call-iptables To 0 For TPROXY, Enable It Per Bridge If That Bridge Needs iptables: ip link set dev <bridge> type bridge nf_call_iptables 1【Previous Value: ${brnf_iptables:-unknown}】"
+      else
+         LOG_WARN "br_netfilter: Can't Set bridge-nf-call-iptables To 0, TPROXY For Bridge Traffic May Fail, Run: sysctl -w net.bridge.bridge-nf-call-iptables=0 And Restart The Plugin【Current Value: ${brnf_iptables:-unknown}】"
+      fi
    fi
 fi
-if [ -e /proc/sys/net/bridge/bridge-nf-call-ip6tables ] && [ "$ipv6_enable" -eq 1 ] && [ "$enable_v6_udp_proxy" -eq 1 ] && { [ "$ipv6_mode" -eq 0 ] || [ "$ipv6_mode" -eq 1 ]; } && ip link show dev docker0 >/dev/null 2>&1; then
-   if ip link set dev docker0 type bridge nf_call_ip6tables 1 >/dev/null 2>&1; then
+if [ -e /proc/sys/net/bridge/bridge-nf-call-ip6tables ] && [ "$ipv6_enable" -eq 1 ] && { [ "$ipv6_mode" -eq 0 ] || { [ "$ipv6_mode" -eq 1 ] && [ "$enable_v6_udp_proxy" -eq 1 ]; }; }; then
+   brnf_ip6tables="$(cat /proc/sys/net/bridge/bridge-nf-call-ip6tables 2>/dev/null)"
+   if [ "$brnf_ip6tables" != "0" ]; then
       printf '0\n' > /proc/sys/net/bridge/bridge-nf-call-ip6tables 2>/dev/null
+      if [ "$(cat /proc/sys/net/bridge/bridge-nf-call-ip6tables 2>/dev/null)" = "0" ]; then
+         LOG_WARN "br_netfilter: Set bridge-nf-call-ip6tables To 0 For IPv6 TPROXY, Enable It Per Bridge If That Bridge Needs ip6tables: ip link set dev <bridge> type bridge nf_call_ip6tables 1【Previous Value: ${brnf_ip6tables:-unknown}】"
+      else
+         LOG_WARN "br_netfilter: Can't Set bridge-nf-call-ip6tables To 0, IPv6 TPROXY For Bridge Traffic May Fail, Run: sysctl -w net.bridge.bridge-nf-call-ip6tables=0 And Restart The Plugin【Current Value: ${brnf_ip6tables:-unknown}】"
+      fi
    fi
 fi
 
@@ -1907,7 +1943,7 @@ if [ -n "$FW4" ]; then
             nft 'add rule inet fw4 openclash_mangle ip daddr @localnetwork counter return'
             nft 'add rule inet fw4 openclash_mangle ct direction reply counter return'
             if [ "$en_mode" = "fake-ip" ]; then
-               nft add rule inet fw4 openclash_mangle meta l4proto { udp } ip daddr { "$fakeip_range" } mark set "$PROXY_FWMARK" tproxy ip to 127.0.0.1:"$tproxy_port" counter accept
+               nft add rule inet fw4 openclash_mangle meta l4proto { udp } ip daddr { "$fakeip_range" } tproxy ip to 127.0.0.1:"$tproxy_port" mark set "$PROXY_FWMARK" counter accept
             fi
             nft 'add rule inet fw4 openclash_mangle ip daddr @wan_ac_black_ips counter return'
             nft 'add rule inet fw4 openclash_mangle th dport @wan_ac_black_ports counter return'
@@ -1931,7 +1967,7 @@ if [ -n "$FW4" ]; then
             fi
 
             nft 'add rule inet fw4 openclash_mangle ip protocol udp counter jump openclash_upnp'
-            nft add rule inet fw4 openclash_mangle meta l4proto { udp } mark set "$PROXY_FWMARK" tproxy ip to 127.0.0.1:"$tproxy_port" counter accept
+            nft add rule inet fw4 openclash_mangle meta l4proto { udp } tproxy ip to 127.0.0.1:"$tproxy_port" mark set "$PROXY_FWMARK" counter accept
             nft add rule inet fw4 mangle_prerouting meta nfproto {ipv4} $wan_guard ip protocol udp counter jump openclash_mangle
          fi
          if [ "$enable_udp_proxy" -ne 1 ] && [ "$en_mode" = "fake-ip" ]; then
@@ -1941,7 +1977,7 @@ if [ -n "$FW4" ]; then
             proxy_throw_route_add "$fakeip_range"
             nft 'add chain inet fw4 openclash_mangle'
             nft 'flush chain inet fw4 openclash_mangle'
-            nft add rule inet fw4 openclash_mangle meta l4proto { udp } ip daddr { "$fakeip_range" } mark set "$PROXY_FWMARK" tproxy ip to 127.0.0.1:"$tproxy_port" counter accept
+            nft add rule inet fw4 openclash_mangle meta l4proto { udp } ip daddr { "$fakeip_range" } tproxy ip to 127.0.0.1:"$tproxy_port" mark set "$PROXY_FWMARK" counter accept
             nft add rule inet fw4 mangle_prerouting meta nfproto {ipv4} $wan_guard ip protocol udp counter jump openclash_mangle
          fi
 
@@ -2254,7 +2290,7 @@ if [ -n "$FW4" ]; then
          nft 'add rule inet fw4 openclash_mangle_v6 ether saddr @lan_ac_black_macs counter return'
          if [ "$ipv6_mode" -ne 1 ] && [ "$ipv6_mode" -ne 3 ]; then
             if [ "$ipv6_mode" -eq 0 ]; then
-               nft add rule inet fw4 openclash_mangle_v6 ip6 nexthdr {tcp} ip6 daddr { "$fakeip_range6" } mark set "$PROXY_FWMARK" tproxy ip6 to :"$tproxy_port" counter accept
+               nft add rule inet fw4 openclash_mangle_v6 ip6 nexthdr {tcp} ip6 daddr { "$fakeip_range6" } tproxy ip6 to :"$tproxy_port" mark set "$PROXY_FWMARK" counter accept
             else
                nft add rule inet fw4 openclash_mangle_v6 ip6 nexthdr {tcp} ip6 daddr { "$fakeip_range6" } mark set "$PROXY_FWMARK" counter
             fi
@@ -2264,7 +2300,7 @@ if [ -n "$FW4" ]; then
             nft add rule inet fw4 openclash_mangle_v6 ip6 nexthdr {udp} ip6 daddr { "$fakeip_range6" } mark set "$PROXY_FWMARK" counter
          else
             if [ "$enable_v6_udp_proxy" -eq 1 ]; then
-               nft add rule inet fw4 openclash_mangle_v6 ip6 nexthdr {udp} ip6 daddr { "$fakeip_range6" } mark set "$PROXY_FWMARK" tproxy ip6 to :"$tproxy_port" counter accept
+               nft add rule inet fw4 openclash_mangle_v6 ip6 nexthdr {udp} ip6 daddr { "$fakeip_range6" } tproxy ip6 to :"$tproxy_port" mark set "$PROXY_FWMARK" counter accept
             fi
          fi
          nft 'add rule inet fw4 openclash_mangle_v6 ip6 daddr @wan_ac_black_ipv6s counter return'
@@ -2292,7 +2328,7 @@ if [ -n "$FW4" ]; then
       #tcp Tproxy && TUN
       if [ "$ipv6_mode" -ne 1 ] && [ "$ipv6_mode" -ne 3 ]; then
          if [ "$ipv6_mode" -eq 0 ]; then
-            nft add rule inet fw4 openclash_mangle_v6 ip6 nexthdr {tcp} mark set "$PROXY_FWMARK" tproxy ip6 to :"$tproxy_port" counter accept comment \"OpenClash TCP Tproxy\"
+            nft add rule inet fw4 openclash_mangle_v6 ip6 nexthdr {tcp} tproxy ip6 to :"$tproxy_port" mark set "$PROXY_FWMARK" counter accept comment \"OpenClash TCP Tproxy\"
          else
             nft add rule inet fw4 openclash_mangle_v6 ip6 nexthdr {tcp} mark set "$PROXY_FWMARK" counter
          fi
@@ -2303,7 +2339,7 @@ if [ -n "$FW4" ]; then
          nft add rule inet fw4 openclash_mangle_v6 ip6 nexthdr {udp} mark set "$PROXY_FWMARK" counter
       else
          if [ "$enable_v6_udp_proxy" -eq 1 ]; then
-            nft add rule inet fw4 openclash_mangle_v6 ip6 nexthdr {udp} mark set "$PROXY_FWMARK" tproxy ip6 to :"$tproxy_port" counter accept comment \"OpenClash UDP Tproxy\"
+            nft add rule inet fw4 openclash_mangle_v6 ip6 nexthdr {udp} tproxy ip6 to :"$tproxy_port" mark set "$PROXY_FWMARK" counter accept comment \"OpenClash UDP Tproxy\"
          fi
       fi
 
@@ -3412,10 +3448,9 @@ add_overwrite_cron()
    fi
 
    safe_name=$(printf '%s' "$name" | md5sum | cut -c1-8)
-   eval "restart_flag=\${OVERWRITE_RESTART_FLAG_${safe_name}}"
    cron_dest="/etc/openclash/overwrite/$name"
    cron_cmd="source /usr/share/openclash/openclash_curl.sh && DOWNLOAD_FILE_CURL $(cron_quote "$url") $(cron_quote "$cron_dest") $(cron_quote "$cron_dest")"
-   if [ "$restart_flag" = "1" ]; then
+   if grep -Fxq "#restart $safe_name" "$OVERWRITE_CRON_FILE" 2>/dev/null; then
       cron_cmd="$cron_cmd && [ \"\$?\" -eq 0 ] && /etc/init.d/openclash restart"
    fi
    cron_cmd="$cron_cmd #openclash-overwrite-download"
@@ -3500,70 +3535,78 @@ overwrite_config_match_item()
 
 expand_env_vars()
 {
-   #Expand $VAR / ${VAR} and ${VAR:-default}, keep all other characters as-is
-   local rest="$1"
-   local out="" head name val c word op
+   #Expand $VAR / ${VAR} and ${VAR:-default}, \$ keeps a literal $, keep all other characters as-is
+   local _env_rest="$1"
+   local _env_out _env_head _env_name _env_val _env_c _env_word _env_op
 
    while :; do
-      case "$rest" in
+      case "$_env_rest" in
          *'$'*) ;;
-         *) out="$out$rest"; break;;
+         *) _env_out="$_env_out$_env_rest"; break;;
       esac
-      head="${rest%%\$*}"
-      out="$out$head"
-      rest="${rest#*\$}"
-      name=""
-      case "$rest" in
+      _env_head="${_env_rest%%\$*}"
+      _env_rest="${_env_rest#*\$}"
+      case "$_env_head" in
+         *'\')
+            _env_out="$_env_out${_env_head%?}\$"
+            continue
+            ;;
+      esac
+      _env_out="$_env_out$_env_head"
+      _env_name=""
+      case "$_env_rest" in
          '{'*)
-            case "${rest#\{}" in
+            case "${_env_rest#\{}" in
                *'}'*)
-                  name="${rest#\{}"; name="${name%%\}*}"
-                  op=""
-                  word=""
-                  case "$name" in
-                     *:-*) op=":-"; word="${name#*:-}"; name="${name%%:-*}";;
+                  _env_name="${_env_rest#\{}"; _env_name="${_env_name%%\}*}"
+                  _env_op=""
+                  _env_word=""
+                  case "$_env_name" in
+                     *:-*) _env_op=":-"; _env_word="${_env_name#*:-}"; _env_name="${_env_name%%:-*}";;
                   esac
-                  case "$name" in
-                     ""|*[!A-Za-z0-9_]*|[0-9]*) out="$out\${$name$op$word}";;
+                  case "$_env_name" in
+                     ""|*[!A-Za-z0-9_]*|[0-9]*) _env_out="$_env_out\${$_env_name$_env_op$_env_word}";;
                      *)
-                        eval "val=\${$name-}"
-                        if [ -n "$op" ] && [ -z "$val" ]; then
-                           out="$out$(expand_env_vars "$word")"
+                        eval "_env_val=\${$_env_name-}"
+                        if [ -n "$_env_op" ] && [ -z "$_env_val" ]; then
+                           _env_out="$_env_out$(expand_env_vars "$_env_word")"
                         else
-                           out="$out$val"
+                           _env_out="$_env_out$_env_val"
                         fi
                         ;;
                   esac
-                  rest="${rest#*\}}"
+                  _env_rest="${_env_rest#*\}}"
                   ;;
-               *) out="$out\$";;
+               *) _env_out="$_env_out\$";;
             esac
             continue
             ;;
          '$'*)
-            out="$out\$\$"
-            rest="${rest#?}"
+            _env_out="$_env_out\$\$"
+            _env_rest="${_env_rest#?}"
             continue
             ;;
       esac
       while :; do
-         c="${rest%"${rest#?}"}"
-         case "$c" in
-            [A-Za-z0-9_]) name="$name$c"; rest="${rest#?}";;
+         _env_c="${_env_rest%"${_env_rest#?}"}"
+         case "$_env_c" in
+            [A-Za-z0-9_]) _env_name="$_env_name$_env_c"; _env_rest="${_env_rest#?}";;
             *) break;;
          esac
       done
-      case "$name" in
-         ""|[0-9]*) out="$out\$$name";;
-         *) eval "val=\${$name-}"; out="$out$val";;
+      case "$_env_name" in
+         ""|[0-9]*) _env_out="$_env_out\$$_env_name";;
+         *) eval "_env_val=\${$_env_name-}"; _env_out="$_env_out$_env_val";;
       esac
    done
 
-   printf '%s' "$out"
+   printf '%s' "$_env_out"
 }
 
 overwrite_file()
 {
+   local overwrite_cron_next cron_job
+   overwrite_cron_next=$(mktemp "${OVERWRITE_CRON_FILE}.XXXXXX") || return 1
    clear_overwrite_set
 
    overwrite_lines="/tmp/yaml_openclash_overwrite_lines"
@@ -3847,13 +3890,14 @@ overwrite_file()
          fi
          if [ "$cron" != "0" ]; then
             LOG_TIP "Add Cron for【Cron Job => time: $cron, url: $url, path: $path, restart: ${restart:-false}】"
-            if ! grep -qF -- "$url" "$CRON_FILE" 2>/dev/null; then
-               cron_cmd="source /usr/share/openclash/openclash_curl.sh && DOWNLOAD_FILE_CURL $(cron_quote "$url") $(cron_quote "$path") $(cron_quote "$path")"
-               [ -n "$ua" ] && cron_cmd="$cron_cmd $(cron_quote "$ua")"
-               if [ "$restart" = "1" ] || [ "$restart" = "true" ]; then
-                  cron_cmd="$cron_cmd && [ \"\$?\" -eq 0 ] && /etc/init.d/openclash restart"
-               fi
-               cron_append "$cron $cron_cmd #openclash-overwrite-download"
+            cron_cmd="source /usr/share/openclash/openclash_curl.sh && DOWNLOAD_FILE_CURL $(cron_quote "$url") $(cron_quote "$path") $(cron_quote "$path")"
+            [ -n "$ua" ] && cron_cmd="$cron_cmd $(cron_quote "$ua")"
+            if [ "$restart" = "1" ] || [ "$restart" = "true" ]; then
+               cron_cmd="$cron_cmd && /etc/init.d/openclash restart"
+            fi
+            cron_job="$cron $cron_cmd #openclash-overwrite-download"
+            if ! grep -Fxq -- "$cron_job" "$overwrite_cron_next"; then
+               printf '%s\n' "$cron_job" >> "$overwrite_cron_next" || { rm -f "$overwrite_cron_next"; return 1; }
             fi
          fi
       done < "$download_file_lines_tmp"
@@ -3951,7 +3995,7 @@ overwrite_file()
                strip_quotes "$val"
                val_key=$(expand_env_vars "$OVERWRITE_STRIPPED")
                case "$val_key" in
-                  1|true|yes) eval "OVERWRITE_RESTART_FLAG_${module_flag_name}=1";;
+                  1|true|yes) printf '#restart %s\n' "$module_flag_name" >> "$overwrite_cron_next" || { rm -f "$overwrite_cron_next"; return 1; };;
                esac
             else
                case " $allowed_types_map " in
@@ -4016,6 +4060,7 @@ EOF
    else
       clear_overwrite_set
    fi
+   mv -f "$overwrite_cron_next" "$OVERWRITE_CRON_FILE" || { rm -f "$overwrite_cron_next"; return 1; }
 }
 
 clear_overwrite_set()
@@ -4153,7 +4198,7 @@ start_service()
       LOG_OUT "Step 1: Get The Configuration..."
       # Check instead of restart
       quick_state_check
-      overwrite_file
+      overwrite_file || { LOG_ERROR "Unable To Prepare Overwrite Schedule"; start_fail; }
       get_config
       config_choose
       do_run_mode
@@ -4247,7 +4292,7 @@ start_service()
          LOG_WARN "Please Note That Network May Abnormal With IPv6's DHCP Server"
       fi
 
-      rm -rf /tmp/yaml_*
+      cleanup_yaml_temps
    }
 
    echo "OpenClash Already Start!"
@@ -4321,7 +4366,7 @@ stop_service()
       del_cron
       clear_overwrite_set
       rm -rf /tmp/openclash_jobs
-      rm -rf /tmp/yaml_*
+      cleanup_yaml_temps
    } >/dev/null 2>&1
 
    echo "OpenClash Already Stop!"

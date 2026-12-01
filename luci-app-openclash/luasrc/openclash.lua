@@ -29,6 +29,7 @@ local os    = require "os"
 local ltn12 = require "luci.ltn12"
 local fs	= require "nixio.fs"
 local nutil = require "nixio.util"
+local nixio = require "nixio"
 
 local uci = require "luci.model.uci".cursor()
 local SYS  = require "luci.sys"
@@ -45,11 +46,13 @@ local i18n = require "luci.i18n"
 
 local type  = type
 local string  = string
+local tonumber = tonumber
 local tostring = tostring
 local table = table
 local math = math
 local pcall = pcall
 local ipairs = ipairs
+local pairs, next = pairs, next
 local b64chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
 
 --- LuCI filesystem library.
@@ -327,6 +330,39 @@ function is_safe_filename(name)
 	return name:find("[/%z\1-\31\127]") == nil
 end
 
+function save_config_selection(cursor, config_file, enable)
+	if config_file then
+		local name = config_file:match("^/etc/openclash/config/([^/]+)$")
+		if not name or name == "." or name == ".." or not isfile(config_file) then
+			return false, i18n.translate("Config Not Found")
+		end
+		local validate = "ruby -ryaml -rYAML -I /usr/share/openclash -E UTF-8 -e " ..
+			"'exit(%w[OK NO_PROXIES EMPTY].include?(YAML.subscription_status(ARGV.fetch(0))))' "
+		if SYS.call(validate .. UTIL.shellquote(config_file) .. " >/dev/null 2>&1") ~= 0 then
+			return false, i18n.translate("Config File Format Validation Failed...")
+		end
+	end
+
+	local changes = { config_path = config_file, enable = enable }
+	local previous, read_error = cursor:get_all("openclash", "config")
+	if not previous or read_error then return false, i18n.translate("Failed to save") end
+	for option, value in pairs(changes) do
+		if value == previous[option] then changes[option] = nil end
+	end
+	if not next(changes) then return true end
+	if cursor:tset("openclash", "config", changes) and cursor:commit("openclash") then
+		return true
+	end
+	for option in pairs(changes) do
+		if previous[option] == nil then
+			cursor:delete("openclash", "config", option)
+		else
+			cursor:set("openclash", "config", option, previous[option])
+		end
+	end
+	return false, i18n.translate("Failed to save")
+end
+
 function filesize(e)
 	local t=0
 	local a={' KB',' MB',' GB',' TB',' PB'}
@@ -349,13 +385,13 @@ function lanip(loopback)
 	if lan_int_name == "0" then
 		lan_ip = SYS.exec("uci -q get network.lan.ipaddr 2>/dev/null |awk -F '/' '{print $1}' 2>/dev/null |tr -d '\n'")
 	else
-		lan_ip = SYS.exec(string.format("ip address show %s 2>/dev/null | grep -w 'inet' 2>/dev/null | grep -Eo 'inet [0-9\.]+' | awk '{print $2}' | head -1 | tr -d '\n'", UTIL.shellquote(lan_int_name)))
+		lan_ip = SYS.exec(string.format("ip address show %s 2>/dev/null | grep -w 'inet' 2>/dev/null | grep -Eo 'inet [0-9.]+' | awk '{print $2}' | head -1 | tr -d '\n'", UTIL.shellquote(lan_int_name)))
 	end
 	if not lan_ip or lan_ip == "" then
-		lan_ip = SYS.exec("ip address show $(uci -q -p /tmp/state get network.lan.ifname || uci -q -p /tmp/state get network.lan.device) | grep -w 'inet'  2>/dev/null | grep -Eo 'inet [0-9\.]+' | awk '{print $2}' | head -1 | tr -d '\n'")
+		lan_ip = SYS.exec("ip address show $(uci -q -p /tmp/state get network.lan.ifname || uci -q -p /tmp/state get network.lan.device) | grep -w 'inet'  2>/dev/null | grep -Eo 'inet [0-9.]+' | awk '{print $2}' | head -1 | tr -d '\n'")
 	end
 	if not lan_ip or lan_ip == "" then
-		lan_ip = SYS.exec("ip addr show 2>/dev/null | grep -w 'inet' | grep 'global' | grep 'brd' | grep -Eo 'inet [0-9\.]+' | awk '{print $2}' | head -n 1 | tr -d '\n'")
+		lan_ip = SYS.exec("ip addr show 2>/dev/null | grep -w 'inet' | grep 'global' | grep 'brd' | grep -Eo 'inet [0-9.]+' | awk '{print $2}' | head -n 1 | tr -d '\n'")
 	end
 	return lan_ip
 end
@@ -417,6 +453,15 @@ function uci_get_config(section, key)
 	return val
 end
 
+function oix_with_session_lock(action)
+	local lock = nixio.open("/tmp/lock/openclash_oix_google.lock", "a", "600")
+	if not lock then return nil end
+	local ok, result
+	if lock:lock("lock") then ok, result = pcall(action) end
+	lock:close()
+	return ok and result
+end
+
 --- Runs an account command of the core. The request goes over stdin, which keeps its
 -- contents out of the process list; the reply is one JSON object.
 -- @param command	Command name
@@ -439,13 +484,29 @@ function oix_cli(command, request)
 	if not temporary then
 		return nil
 	end
-	local payload = json.stringify(request or {})
+	request = request or {}
+	-- Only an already running local core may supply the fallback route.
+	if SYS.call("pidof clash >/dev/null 2>&1") == 0 then
+		local port = tonumber(uci_get_config("config", "mixed_port") or "7893")
+		if port and port > 0 and port <= 65535 and port == math.floor(port) then
+			local credentials = ""
+			uci:foreach("openclash", "authentication", function(section)
+				if (section.enabled == nil or section.enabled == "1") and section.username and section.username ~= ""
+					and section.password and section.password ~= "" then
+					credentials = HTTP.urlencode(section.username) .. ":" .. HTTP.urlencode(section.password) .. "@"
+					return false
+				end
+			end)
+			request.proxy = "http://" .. credentials .. "127.0.0.1:" .. port
+		end
+	end
+	local payload = json.stringify(request)
 	if payload == "[]" then
 		payload = "{}"
 	end
 	local out
 	if fs.writefile(temporary, payload) then
-		out = SYS.exec(string.format("OIX_CLIENT=openclash CLASH_HOME_DIR=/etc/openclash %s oix %s < %s 2>/dev/null",
+		out = SYS.exec(string.format("OIX_CLIENT=openclash OIX_DEVICE_KEY_DIR=/etc/openclash CLASH_HOME_DIR=/etc/openclash %s oix %s < %s 2>/dev/null",
 			UTIL.shellquote(core), command, UTIL.shellquote(temporary)))
 	end
 	fs.remove(temporary)
@@ -476,25 +537,13 @@ function core_api_command(timing, method, secret, host, port, path, body)
 end
 
 --- Files rebuilt at the next start, and what an interrupted write of them left behind.
--- Archives store member names with "./", and BusyBox matches the whole name.
-local function rebuilt_files(extra)
-	local patterns = {}
-	for _, name in ipairs({".oix_age_key*", "..oix_age_key*", ".oix_device_id*", "..oix_device_id*",
-		"proxy_provider/oixCloud", "proxy_provider/.oixCloud.tmp-*"}) do
-		patterns[#patterns + 1] = UTIL.shellquote(name)
-		patterns[#patterns + 1] = UTIL.shellquote("./" .. name)
-	end
-	if extra then
-		patterns[#patterns + 1] = UTIL.shellquote(extra)
-	end
-	return table.concat(patterns, " ")
+local function archive_command(action, target, extra)
+	return "ruby /usr/share/openclash/openclash_backup.rb " .. action .. " " .. UTIL.shellquote(target)
+		.. (extra and " " .. UTIL.shellquote(extra) or "")
 end
 
---- Writes an archive of the plugin directory to stdout, without the rebuilt files.
 function backup_command(target, extra)
-	local root, list = "/etc/openclash/", "/tmp/oc_exclude.txt"
-	return string.format("printf '%%s\\n' %s > %s && exec tar -C %s -X %s -cz %s 2>/dev/null",
-		rebuilt_files(extra), UTIL.shellquote(list), UTIL.shellquote(root), UTIL.shellquote(list), target)
+	return "exec " .. archive_command("create", target, extra)
 end
 
 function get_file_path_from_request()
@@ -517,27 +566,12 @@ function get_file_path_from_request()
 	return file_path
 end
 
+function backup_upload_path()
+	return (SYS.exec("mktemp /tmp/.openclash-upload.XXXXXX 2>/dev/null") or ""):match("^(%S+)")
+end
+
 function restore_backup(archive)
-	local root, config_path = "/etc/openclash/", "/etc/config/openclash"
-	local quoted = UTIL.shellquote(archive)
-	local listfile = "/tmp/oc_restore.list"
-	local excludefile = "/tmp/oc_restore.exclude"
-	-- list the archive before touching /etc/openclash: a broken upload used to report
-	-- success because every tar/mv error was discarded, and members with absolute or
-	-- parent-relative paths must not be extracted
-	local tarok = SYS.call("tar tzf " .. quoted .. " >" .. listfile .. " 2>/dev/null") == 0
-	local has_members = SYS.call("grep -q . " .. listfile) == 0
-	local has_config = SYS.call("grep -Fxq './openclash' " .. listfile) == 0
-	local unsafe = SYS.call("grep -qE '(^|/)\\.\\./|^/' " .. listfile) == 0
-	local restored = false
-	if tarok and has_members and has_config and not unsafe then
-		SYS.call(string.format("printf '%%s\\n' %s > %s", rebuilt_files(), excludefile))
-		if SYS.call(string.format("tar -C %s -X %s -xzf %s >/dev/null 2>&1", UTIL.shellquote(root), excludefile, quoted)) == 0 then
-			restored = SYS.call(string.format("mv -f %s %s >/dev/null 2>&1", UTIL.shellquote(root .. "openclash"), UTIL.shellquote(config_path))) == 0
-		end
-	end
-	SYS.call("rm -f " .. listfile .. " " .. excludefile)
-	return restored
+	return SYS.call(archive_command("restore", archive) .. " >/dev/null 2>&1") == 0
 end
 
 function get_age_keys(file)
@@ -646,91 +680,40 @@ function decode64(data)
 	return table.concat(out)
 end
 
-function config_refs(old_file_name, new_file_name)
+function config_refs(old_file_name, new_file_name, cursor)
 	if not old_file_name or old_file_name == "" then return end
-	local old_name_no_ext = filename(basename(old_file_name))
+	local writer = cursor or uci
 	local old_file_full = basename(old_file_name)
-	local is_rename = new_file_name and new_file_name ~= ""
-	local new_name_no_ext, new_file_full
-
-	if is_rename then
-		new_name_no_ext = filename(basename(new_file_name))
+	local old_name_no_ext = filename(old_file_full)
+	local new_file_full, new_name_no_ext
+	if new_file_name and new_file_name ~= "" then
 		new_file_full = basename(new_file_name)
+		new_name_no_ext = filename(new_file_full)
 	end
 
-	uci:foreach("openclash", "config_subscribe",
-		function(s)
-			if s.name == old_name_no_ext then
-				if is_rename and new_name_no_ext ~= new_file_name then
-					uci:set("openclash", s[".name"], "name", new_name_no_ext)
+	local ok = true
+	local function update(section_type, option, old_value, new_value)
+		if not ok then return end
+		local _, read_error = writer:foreach("openclash", section_type, function(s)
+			if ok and s[option] == old_value then
+				if new_file_full and new_name_no_ext ~= new_file_name then
+					ok = writer:set("openclash", s[".name"], option, new_value)
 				else
-					uci:delete("openclash", s[".name"])
+					ok = writer:delete("openclash", s[".name"])
 				end
 			end
-		end
-	)
+		end)
+		if read_error then ok = false end
+	end
+	for _, section_type in ipairs({"config_subscribe", "subscribe_info", "config_age_secret"}) do
+		update(section_type, "name", old_name_no_ext, new_name_no_ext)
+	end
+	for _, section_type in ipairs({"proxy_groups", "proxy_providers", "proxies"}) do
+		update(section_type, "config", old_file_full, new_file_full)
+	end
+	if not ok then return false end
 
-	uci:foreach("openclash", "subscribe_info",
-		function(s)
-			if s.name == old_name_no_ext then
-				if is_rename and new_name_no_ext ~= new_file_name then
-					uci:set("openclash", s[".name"], "name", new_name_no_ext)
-				else
-					uci:delete("openclash", s[".name"])
-				end
-			end
-		end
-	)
-
-	uci:foreach("openclash", "proxy_groups",
-		function(s)
-			if s.config == old_file_full then
-				if is_rename and new_name_no_ext ~= new_file_name then
-					uci:set("openclash", s[".name"], "config", new_file_full)
-				else
-					uci:delete("openclash", s[".name"])
-				end
-			end
-		end
-	)
-
-	uci:foreach("openclash", "proxy_providers",
-		function(s)
-			if s.config == old_file_full then
-				if is_rename and new_name_no_ext ~= new_file_name then
-					uci:set("openclash", s[".name"], "config", new_file_full)
-				else
-					uci:delete("openclash", s[".name"])
-				end
-			end
-		end
-	)
-
-	uci:foreach("openclash", "proxies",
-		function(s)
-			if s.config == old_file_full then
-				if is_rename and new_name_no_ext ~= new_file_name then
-					uci:set("openclash", s[".name"], "config", new_file_full)
-				else
-					uci:delete("openclash", s[".name"])
-				end
-			end
-		end
-	)
-
-	uci:foreach("openclash", "config_age_secret",
-		function(s)
-			if s.name == old_name_no_ext then
-				if is_rename and new_name_no_ext ~= new_file_name then
-					uci:set("openclash", s[".name"], "name", new_name_no_ext)
-				else
-					uci:delete("openclash", s[".name"])
-				end
-			end
-		end
-	)
-
-	if is_rename then
+	if new_file_full then
 		-- Traffic history is stored per config name, keep it with the renamed config
 		local old_history = "/etc/openclash/history/" .. old_name_no_ext .. ".db"
 		local new_history = "/etc/openclash/history/" .. new_name_no_ext .. ".db"
@@ -739,7 +722,30 @@ function config_refs(old_file_name, new_file_name)
 		end
 	end
 
-	uci:commit("openclash")
+	-- Account migration commits its selection, references and subscription together.
+	return cursor ~= nil or writer:commit("openclash")
+end
+
+-- Stage the references to the managed config on the same cursor as the subscription.
+function oix_migrate_config(cursor, old_path, new_path, select_profile)
+	local config = cursor:get_all("openclash", "config")
+	if not config then return false end
+	if (select_profile or config.config_path == old_path)
+		and not cursor:set("openclash", "config", "config_path", new_path) then return false end
+	if not config_refs(old_path, new_path, cursor) then return false end
+
+	local ok = true
+	local _, read_error = cursor:foreach("openclash", "config_overwrite", function(s)
+		local paths = s.config
+		if type(paths) == "string" then paths = {paths} end
+		if type(paths) ~= "table" then return end
+		local changed = false
+		for i, path in ipairs(paths) do
+			if path == old_path then paths[i], changed = new_path, true end
+		end
+		if changed and not cursor:set_list("openclash", s[".name"], "config", paths) then ok = false end
+	end)
+	return ok and not read_error
 end
 
 --- Effective auto update settings of a config_subscribe section; entries written

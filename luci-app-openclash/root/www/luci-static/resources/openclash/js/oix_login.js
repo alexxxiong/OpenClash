@@ -15,6 +15,8 @@ var OixCloud = {
     loggedIn: window.ocOixBoot.loggedIn,
     activeTab: 'account',
     pollTimer: null,
+    infoRequest: 0,
+    accountSession: 0,
     googlePopup: null,
     googleChannel: null,
     googleTimer: null,
@@ -52,6 +54,10 @@ var OixCloud = {
             data.email = email; data.passwd = passwd;
         }
         this.streamLogin(data, document.querySelectorAll('#oix-login-section .oix-btn-primary'));
+    },
+
+    updateSubscription: function(button) {
+        this.streamLogin({refresh: '1'}, [button]);
     },
 
     googleLogin: function() {
@@ -103,26 +109,47 @@ var OixCloud = {
 
     streamLogin: function(data, btns) {
         var self = this;
+        var session = this.accountSession;
         OixMsg.hide();
-        btns.forEach(function(b){ ocSetBtnBusy(b, true, '<%:Login...%>'); });
+        btns.forEach(function(b){ ocSetBtnBusy(b, true, data.refresh ? '<%:Downloading config...%>' : '<%:Login...%>'); });
 
         var updateBtnText = function(text) {
+            if (session !== self.accountSession) return;
             btns.forEach(function(b){
                 var span = b.querySelector('span:not(.loading-spinner)');
                 if (span) { span.textContent = text; }
             });
         };
 
-        var onLoginSuccess = function() {
+        var onLoginSuccess = function(suggestNodeFilter, warning) {
             btns.forEach(function(b){ ocSetBtnBusy(b, false); });
-            var info = '<%:oixCloud configuration and nodes are ready%>';
-            OixMsg.show(info, 'success', 20000);
+            if (session !== self.accountSession) return;
+            if (!data.refresh) session = ++self.accountSession;
+            var info = warning || '<%:oixCloud configuration is active and a node passed the connectivity check%>';
+            OixMsg.show(info, warning ? 'info' : 'success', 20000);
             self.loggedIn = true; self.showLoggedIn(); self.loadAccountInfo(); self.startPolling();
+            if (suggestNodeFilter) {
+                ocConfirm({
+                    title: '<%:Node Filter%>',
+                    body: '<%:Review the recommended nodes for your plan on the oixCloud website%>',
+                    buttons: [
+                        {label: '<%:Cancel%>', value: false},
+                        {label: '<%:Node Filter%>', value: true, kind: 'primary'}
+                    ]
+                }).then(function(open) {
+                    if (open && self.loggedIn && session === self.accountSession) self.openNodeFilter();
+                });
+            }
         };
 
-        var onLoginError = function(msg) {
+        var onLoginError = function(msg, code) {
             btns.forEach(function(b){ ocSetBtnBusy(b, false); });
-            OixMsg.show('<%:oixCloud Login Failed:%> ' + msg, 'error');
+            if (session !== self.accountSession) return;
+            if (code === 'session_changed') { window.location.reload(); return; }
+            if (code === 'auth') {
+                self.loggedIn = false; self.stopPolling(); self.showLoggedOut();
+            }
+            OixMsg.show((data.refresh ? '<%:Subscription update failed:%>' : '<%:oixCloud Login Failed:%>') + ' ' + msg, 'error');
             self.rebuildCredentials();
         };
 
@@ -146,10 +173,10 @@ var OixCloud = {
                         var obj = JSON.parse(line);
                         if (obj.stage === 'done' && obj.result === 200) {
                             finished = true;
-                            onLoginSuccess();
+                            onLoginSuccess(obj.suggest_node_filter === true, obj.warning);
                         } else if (obj.stage === 'error') {
                             finished = true;
-                            onLoginError(obj.result || '<%:oixCloud Login Failed%>');
+                            onLoginError(obj.result || '<%:oixCloud Login Failed%>', obj.code);
                         } else if (obj.text) {
                             updateBtnText(obj.text);
                         }
@@ -189,10 +216,14 @@ var OixCloud = {
 
     doLogout: function() {
         var self = this;
+        var session = this.accountSession;
         var btn = document.querySelector('#oix-logged-section .oix-btn-danger');
         if (btn) { btn.origHTML = btn.innerHTML; btn.disabled = true; var svg = btn.querySelector('svg'); btn.innerHTML = (svg ? svg.outerHTML : '') + ' <span><%:Logout...%></span>'; }
+        this.stopGoogleWait();
         XHR.get(OIX_URLS.logout, null, function(x, status) {
             if (btn) { btn.disabled = false; btn.innerHTML = btn.origHTML; }
+            if (session !== self.accountSession) return;
+            if (status && status.code === 'session_changed') { window.location.reload(); return; }
             if (x && x.status == 200 && status && status.result == 200) {
                 if (status.warning) { OixMsg.show(status.warning, 'error'); }
                 else { OixMsg.show('<%:oixCloud Logout Successful%>', 'success', 2000); }
@@ -210,6 +241,8 @@ var OixCloud = {
     },
 
     showLoggedOut: function() {
+        ++this.accountSession;
+        ++this.infoRequest;
         document.getElementById('oix-login-section').classList.remove('oc-hidden');
         document.getElementById('oix-logged-section').classList.add('oc-hidden');
         this.showNodeFilter(null);
@@ -245,8 +278,15 @@ var OixCloud = {
 
     loadAccountInfo: function() {
         var self = this;
+        var request = ++this.infoRequest;
         XHR.get(OIX_URLS.info, null, function(x, status) {
-            if (x && x.status == 200 && status && status.result && typeof status.result === 'object') {
+            if (!self.loggedIn || request !== self.infoRequest) return;
+            if (x && x.status == 200 && status && status.code === 'auth') {
+                if (self.loggedIn) {
+                    self.loggedIn = false; self.stopPolling(); self.showLoggedOut();
+                    OixMsg.show(status.error || '<%:Sign-in token is invalid or expired, please sign in again%>', 'error');
+                }
+            } else if (x && x.status == 200 && status && status.result && typeof status.result === 'object') {
                 document.getElementById('oix-cards').classList.remove('oc-hidden');
                 self.renderAccountInfo(status.result);
                 self.renderAnnouncement(status.result);
@@ -261,49 +301,62 @@ var OixCloud = {
     },
 
     renderAnnouncement: function(result) {
-        if (result.announcement && result.announcement.content) {
+        var announcement = result.announcement;
+        var content = window.OCMarkdown && OCMarkdown.announcementContent &&
+            OCMarkdown.announcementContent(announcement);
+        if (content) {
             var el = document.getElementById('oix-announce');
             var body = document.getElementById('oix-announce-body');
             var arrow = document.getElementById('oix-announce-arrow');
             if (el && body) {
                 el.classList.remove('oc-hidden');
-                body.innerHTML = '<strong>' + (result.announcement.date || '') + ': </strong>' + result.announcement.content;
+                body.textContent = '';
+                if (announcement.date) {
+                    var date = document.createElement('strong');
+                    date.textContent = announcement.date;
+                    body.appendChild(date);
+                }
+                body.appendChild(content);
                 body.classList.remove('oix-collapsed');
+                if (arrow) {
+                    arrow.classList.add('oc-hidden');
+                    arrow.style.transform = '';
+                }
                 var ref = document.getElementById('oix-cards');
                 var measureContent = function() {
                     if (!ref || ref.offsetWidth === 0) return;
                     var cs = getComputedStyle(body);
                     var fontSize = parseFloat(cs.fontSize) || 12;
                     var maxH = fontSize * 5.6;
-                    var measure = document.createElement('div');
-                    measure.style.font = cs.font;
-                    measure.style.lineHeight = cs.lineHeight;
-                    measure.style.wordBreak = cs.wordBreak;
-                    measure.style.width = ref.offsetWidth + 'px';
-                    measure.style.position = 'absolute';
-                    measure.style.visibility = 'hidden';
-                    measure.innerHTML = (result.announcement.date || '') + ': ' + result.announcement.content;
-                    ref.parentElement.appendChild(measure);
-                    var fullH = measure.scrollHeight;
-                    ref.parentElement.removeChild(measure);
-                    if (fullH > maxH + 4) {
+                    var expandable = body.scrollHeight > maxH + 4;
+                    if (expandable && arrow && arrow.classList.contains('oc-hidden')) {
                         body.classList.add('oix-collapsed');
-                        if (arrow) arrow.classList.remove('oc-hidden');
-                    } else {
-                        if (arrow) arrow.classList.add('oc-hidden');
+                    } else if (!expandable) {
+                        body.classList.remove('oix-collapsed');
+                        if (arrow) arrow.style.transform = '';
                     }
+                    if (arrow) arrow.classList.toggle('oc-hidden', !expandable);
                 };
+                body.querySelectorAll('img').forEach(function(image) {
+                    var onImageSettled = function() {
+                        if (body.contains(image)) measureContent();
+                    };
+                    image.addEventListener('load', onImageSettled, { once: true });
+                    image.addEventListener('error', onImageSettled, { once: true });
+                });
                 if (ref && ref.offsetWidth > 0) {
                     measureContent();
                 } else {
-                    var tabContainer = document.getElementById('tab.openclash.config.oixcloud');
-                    var observer = new MutationObserver(function() {
-                        if (ref && ref.offsetWidth > 0) {
-                            observer.disconnect();
-                            measureContent();
-                        }
-                    });
-                    observer.observe(tabContainer, { attributes: true, attributeFilter: ['style', 'class'] });
+                    var tabContainer = document.getElementById('container.openclash.config.oixcloud');
+                    if (tabContainer && window.MutationObserver) {
+                        var observer = new MutationObserver(function() {
+                            if (ref && ref.offsetWidth > 0) {
+                                observer.disconnect();
+                                measureContent();
+                            }
+                        });
+                        observer.observe(tabContainer, { attributes: true, attributeFilter: ['style', 'class'] });
+                    }
                 }
             }
         } else {
@@ -326,11 +379,8 @@ var OixCloud = {
     },
 
     showNodeFilter: function(rank) {
-        var hidden = !(this.loggedIn && Number(rank) > 0);
-        ['oix-node-filter', 'oix-node-filter-help'].forEach(function(id) {
-            var element = document.getElementById(id);
-            if (element) element.classList.toggle('oc-hidden', hidden);
-        });
+        var btn = document.getElementById('oix-node-filter');
+        if (btn) btn.classList.toggle('oc-hidden', !(this.loggedIn && Number(rank) > 0));
     },
 
     openNodeFilter: function() {
@@ -371,10 +421,19 @@ var OixCloud = {
 
     doCheckin: function() {
         var self = this;
+        var session = this.accountSession;
         var btn = document.querySelector('#oix-logged-section .oix-btn-primary');
         if (btn) { btn.origHTML = btn.innerHTML; btn.disabled = true; var svg = btn.querySelector('svg'); btn.innerHTML = (svg ? svg.outerHTML : '') + ' <span><%:Checkin...%></span>'; }
         XHR.get(OIX_URLS.checkin, null, function(x, status) {
             if (btn) { btn.disabled = false; btn.innerHTML = btn.origHTML; }
+            if (!self.loggedIn || session !== self.accountSession) return;
+            if (status && status.code === 'auth') {
+                self.loggedIn = false;
+                self.stopPolling();
+                self.showLoggedOut();
+                OixMsg.show((status.result && status.result.msg) || '<%:Sign-in token is invalid or expired, please sign in again%>', 'error');
+                return;
+            }
             if (x && x.status == 200 && status && status.result && status.result.ret == 200) {
                 OixMsg.show('<%:oixCloud Checkin Successful, Result:%> ' + (status.result.data && status.result.data.checkin || ''), 'success', 4000);
                 self.loadAccountInfo();
@@ -439,7 +498,7 @@ var OixCloud = {
         inp.type = isPwd ? 'text' : 'password';
         var btn = inp.parentNode.querySelector('.oix-pwd-toggle');
         if (btn) {
-            btn.title = isPwd ? btn.getAttribute('data-show') : btn.getAttribute('data-hide');
+            btn.title = isPwd ? btn.getAttribute('data-hide') : btn.getAttribute('data-show');
         }
         var icon = inp.parentNode.querySelector('svg');
         if (icon) {

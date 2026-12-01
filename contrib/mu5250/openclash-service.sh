@@ -108,6 +108,7 @@ start_run_core() {
     [ -s "$TMP_CONFIG_FILE" ] || start_fail
     ruby "$base/bin/finalize-config.rb" "$TMP_CONFIG_FILE" >> "$LOG_FILE" 2>&1 || start_fail
     export SAFE_PATHS=/usr/share/openclash:/etc/ssl
+    export OIX_DEVICE_KEY_DIR=/etc/openclash
     export CLASH_AGE_SECRET_KEY="$SECRET_KEY" OIX_TOKEN="$OIX_TOKEN" OIX_CLIENT=openclash
     "$CLASH" -t -d "$CLASH_CONFIG" -f "$TMP_CONFIG_FILE" >> "$LOG_FILE" 2>&1 || start_fail
     mv -f "$TMP_CONFIG_FILE" "$CONFIG_FILE" || start_fail

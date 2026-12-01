@@ -38,14 +38,14 @@ if [ "$update_interval" -gt 0 ] && [ -n "$1" ]; then
    update_state="/tmp/openclash_cfg_update_$(printf '%s' "$1" | md5sum | cut -c1-8)"
    subscribe_update_due || exit 0
    # loop jobs queue so a scheduled refresh is not dropped when another one runs
-   set_lock
+   set_lock || exit 1
    # another job may have finished this subscription while this one was waiting
    if ! subscribe_update_due; then
       del_lock
       exit 0
    fi
 else
-   set_lock
+   set_lock || exit 1
 fi
 
 LOGTIME=$(echo $(date "+%Y-%m-%d %H:%M:%S"))
@@ -136,14 +136,27 @@ config_download_managed()
    [ "$(uci_get_config "small_flash_memory")" = "1" ] && core="/tmp/etc/openclash/core/clash_meta"
    if ! "$core" -v 2>/dev/null | grep -q oix || ! "$core" oix managed-config --check >/dev/null 2>&1; then
       OIX_INSTALL_ONLY=1 /usr/share/openclash/openclash_core.sh Oix >/dev/null 2>&1
-   fi
-   if ! "$core" -v 2>/dev/null | grep -q oix || ! "$core" oix managed-config --check >/dev/null 2>&1; then
-      LOG_ERROR "Config File【$name】Needs The oixCloud Core, Please Install It First"
-      DOWNLOAD_RESULT=1
-      return
+      if ! "$core" -v 2>/dev/null | grep -q oix || ! "$core" oix managed-config --check >/dev/null 2>&1; then
+         LOG_ERROR "Config File【$name】Needs The oixCloud Core, Please Install It First"
+         DOWNLOAD_RESULT=1
+         return
+      fi
    fi
    LOG_INFO "Config File【$name】Downloading Through The Core..."
-   reply=$(printf '{"token":"%s","output":"%s"}' "$oix_token" "$CFG_FILE" | OIX_CLIENT=openclash CLASH_HOME_DIR="$CLASH_CONFIG" "$core" oix managed-config -format lines 2>/dev/null)
+   reply=$(printf '{"token":"%s","output":"%s"}' "$oix_token" "$CFG_FILE" | lua -e '
+      local fs = require "luci.openclash"
+      local json = require "luci.jsonc"
+      local request = json.parse(io.read("*a"))
+      local reply = fs.oix_cli("managed-config", request)
+      if not reply then
+         print("error=The oixCloud core is not installed or too old; install it from the Core settings and try again")
+         os.exit(1)
+      end
+      if reply.error then
+         print("error=" .. tostring(reply.error):gsub("[\r\n]", " "))
+         os.exit(1)
+      end
+   ' 2>/dev/null)
    DOWNLOAD_RESULT=$?
    if [ "$DOWNLOAD_RESULT" -ne 0 ]; then
       LOG_OUT "Config File【$name】Download Failed:【$(printf '%s\n' "$reply" | sed -n 's/^error=//p')】"
@@ -250,6 +263,36 @@ config_cus_up()
    fi
 }
 
+replace_subscription()
+{
+   if [ -z "$oix_token" ]; then
+      mv -f "$1" "$CONFIG_FILE"
+      return
+   fi
+   printf '%s\n' "$oix_token" | OIX_PENDING="$1" OIX_TARGET="$CONFIG_FILE" OIX_SECTION="$section" OIX_NAME="$name" lua -e '
+      local fs = require "luci.openclash"
+      local token = io.read("*l")
+      local saved = fs.oix_with_session_lock(function()
+         local uci = require "luci.model.uci".cursor()
+         local section, pending = os.getenv("OIX_SECTION"), os.getenv("OIX_PENDING")
+         if uci:get("openclash", "config", "oix_token") ~= token
+            or uci:get("openclash", section, "name") ~= os.getenv("OIX_NAME") then return false end
+         if pending ~= "" and not os.rename(pending, os.getenv("OIX_TARGET")) then return false end
+         if uci:get("openclash", section, "address") ~= "oixcloud://managed" then
+            if not uci:set("openclash", section, "address", "oixcloud://managed")
+               or not uci:commit("openclash") then return "settings" end
+         end
+         return true
+      end)
+      os.exit(saved == "settings" and 2 or saved and 0 or 1)
+   '
+   case $? in
+      0) return 0 ;;
+      2) LOG_WARN "Configuration was saved, but settings could not be saved; check router storage and try again"; return 0 ;;
+      *) return 1 ;;
+   esac
+}
+
 config_su_check()
 {
    sed -i 's/!<str> /!!str /g' "$CFG_FILE" >/dev/null 2>&1
@@ -269,6 +312,10 @@ config_su_check()
       if [ "$?" -ne 0 ]; then
          LOG_OUT "Config File【$name】Are Updates, Start Replacing..."
       else
+         if [ -n "$oix_token" ] && ! replace_subscription ""; then
+            config_error
+            return
+         fi
          LOG_OUT "Config File【$name】No Change, Do Nothing!"
          [ -n "$NEW_ETAG" ] && SAVE_ETAG_TO_CACHE "$DOWNLOAD_URL" "$NEW_ETAG" "$CONFIG_FILE"
          rm -rf "$CFG_FILE"
@@ -279,7 +326,7 @@ config_su_check()
    fi
    # Same-directory temp keeps the replacement atomic and preserves the file mode
    local temporary="${CONFIG_FILE}.tmp.$$"
-   if ! cp "$CFG_FILE" "$temporary" || ! mv -f "$temporary" "$CONFIG_FILE"; then
+   if ! cp "$CFG_FILE" "$temporary" || ! replace_subscription "$temporary"; then
       rm -f "$temporary"
       LOG_ERROR "Unable to save subscription; existing configuration was kept"
       config_error
@@ -288,11 +335,16 @@ config_su_check()
    rm -f "$CFG_FILE"
    [ -n "$NEW_ETAG" ] && SAVE_ETAG_TO_CACHE "$DOWNLOAD_URL" "$NEW_ETAG" "$CONFIG_FILE"
    LOG_OUT "Config File【$name】Update Successful!"
-   if [ -z "$CONFIG_PATH" ]; then
+   if [ -z "$CONFIG_PATH" ] && [ -z "$oix_token" ]; then
       uci -q set openclash.config.config_path="$CONFIG_FILE"
       uci commit openclash
    fi
-   if [ "$CONFIG_FILE" = "$CONFIG_PATH" ] && [ "$norestart" -eq 0 ]; then
+   local current_path="$CONFIG_PATH"
+   if [ -n "$oix_token" ]; then
+      current_path=$(uci_get_config "config_path")
+      [ "$(uci_get_config "enable")" = 1 ] && pidof clash >/dev/null 2>&1 || return 0
+   fi
+   if [ "$CONFIG_FILE" = "$current_path" ] && [ "$norestart" -eq 0 ]; then
       restart=1
    fi
 }
@@ -408,11 +460,17 @@ convert_custom_param()
       return
    fi
    local p_name="${1%%=*}" p_value="${1#*=}"
-   if [ -z "$append_custom_params" ]; then
-      append_custom_params="&${p_name}=$(urlencode "$p_value")"
-   else
-      append_custom_params="${append_custom_params}\`$(urlencode "$p_value")"
-   fi
+   local encoded before rest previous
+   encoded=$(urlencode "$p_value")
+   case "$append_custom_params" in
+      *"&$p_name="*)
+         before=${append_custom_params%%"&$p_name="*}
+         rest=${append_custom_params#*"&$p_name="}
+         previous=${rest%%&*}
+         append_custom_params="$before&$p_name=$previous\`$encoded${rest#"$previous"}"
+         ;;
+      *) append_custom_params="$append_custom_params&$p_name=$encoded" ;;
+   esac
 }
 
 build_sub_headers()
@@ -453,17 +511,19 @@ sub_info_get()
    CONFIG_FILE="/etc/openclash/config/$name.yaml"
    CFG_FILE="/tmp/$name.yaml"
 
-   # the account's entry follows the sign-in; an address it still holds is dropped
-   if [ "$name" = "oixCloud" ]; then
+   if [ -n "$2" ] && [ "$2" != "$CONFIG_FILE" ] && [ "$2" != "$name" ]; then
+      return
+   fi
+
+   # Older sign-ins used the smart suffix. Keep that file usable until the account page migrates it.
+   if [ "$name" = "oixCloud" ] || [ "$name" = "oixCloud - smart" ]; then
       oix_token=$(uci_get_config "oix_token")
       case "$oix_token" in
          *[!0-9a-f]*) oix_token="" ;;
       esac
-      if [ -n "$oix_token" ] && [ "$address" != "oixcloud://managed" ]; then
+      if [ -n "$oix_token" ]; then
          address="oixcloud://managed"
-         uci -q set openclash."$section".address="$address"
-         uci -q commit openclash
-      elif [ -z "$oix_token" ] && { [ -z "$address" ] || [ "$address" = "oixcloud://managed" ]; }; then
+      elif [ -z "$address" ] || [ "$address" = "oixcloud://managed" ]; then
          if [ "$2" = "$name" ] || [ "$2" = "$CONFIG_FILE" ]; then
             LOG_ERROR "Config File【$name】Needs An oixCloud Sign-In, Nothing Was Updated"
             exit_code=1
@@ -500,9 +560,6 @@ sub_info_get()
       tls13=""
    fi
 
-   if [ -n "$2" ] && [ "$2" != "$CONFIG_FILE" ] && [ "$2" != "$name" ]; then
-      return
-   fi
 
    if [ "$keyword_option" -eq 1 ]; then
       if [ ! -z "$keyword" ] || [ ! -z "$ex_keyword" ]; then
@@ -521,31 +578,32 @@ sub_info_get()
          done
       fi
    fi
-
    if [ "${sub_convert:-0}" -eq 0 ]; then
       subscribe_url=$address
-   elif [ "${sub_convert:-0}" -eq 1 ] && [ -n "$template" ]; then
+   elif [ "${sub_convert:-0}" -eq 1 ]; then
       while IFS= read -r line; do
          line=$(echo "$line" | tr -d '\r')
          subscribe_url=$([ -n "$subscribe_url" ] && echo "$subscribe_url|")$(urlencode "$line")
       done <<EOF
 $address
 EOF
-      if [ "$template" != "0" ]; then
-         template_path=$(grep "^$template," /usr/share/openclash/res/sub_ini.list |awk -F ',' '{print $3}' 2>/dev/null)
-      else
-         template_path=$custom_template_url
+      if [ -n "${template:-}" ]; then
+         if [ "$template" != "0" ]; then
+            template_path=$(grep "^$template," /usr/share/openclash/res/sub_ini.list | awk -F ',' '{print $3}' 2>/dev/null)
+         else
+            template_path=$custom_template_url
+         fi
       fi
+      config_list_foreach "$section" "custom_params" convert_custom_param
+      [ -n "$key_match_param" ] && key_match_param="$(urlencode "(?i)$key_match_param")"
+      [ -n "$key_ex_match_param" ] && key_ex_match_param="$(urlencode "(?i)$key_ex_match_param")"
+      template_param=""
       if [ -n "$template_path" ]; then
-         config_list_foreach "$section" "custom_params" convert_custom_param
          template_path_encode=$(urlencode "$template_path")
-         [ -n "$key_match_param" ] && key_match_param="$(urlencode "(?i)$key_match_param")"
-         [ -n "$key_ex_match_param" ] && key_ex_match_param="$(urlencode "(?i)$key_ex_match_param")"
-         subscribe_url_param="?target=clash&new_name=true&url=$subscribe_url&config=$template_path_encode&include=$key_match_param&exclude=$key_ex_match_param&emoji=$emoji&list=false&sort=$sort$udp&scv=$skip_cert_verify&append_type=$node_type&fdn=true$rule_provider$tfo$tls13$append_custom_params"
-         c_address="$convert_address"
-      else
-         subscribe_url=$address
+         template_param="&config=$template_path_encode"
       fi
+      subscribe_url_param="?target=clash&new_name=true&url=$subscribe_url$template_param&include=$key_match_param&exclude=$key_ex_match_param&emoji=$emoji&list=false&sort=$sort$udp&scv=$skip_cert_verify&append_type=$node_type&fdn=true$rule_provider$tfo$tls13$append_custom_params"
+      c_address="$convert_address"
    else
       subscribe_url=$address
    fi
