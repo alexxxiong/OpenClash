@@ -51,6 +51,7 @@ local tostring = tostring
 local table = table
 local math = math
 local pcall = pcall
+local dofile = dofile
 local ipairs = ipairs
 local pairs, next = pairs, next
 local b64chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
@@ -907,6 +908,13 @@ function cached_value(field, key, compute)
 end
 
 function oc_version()
+    -- Standalone MU5250 installs do not register a package in the factory DB.
+    if fs.access("/usr/share/openclash/mu5250-managed-version.lua") then
+        local ok, version = pcall(dofile, "/usr/share/openclash/mu5250-managed-version.lua")
+        if ok and type(version) == "string" and version:match("^%d+%.%d+%.%d+$") then
+            return version
+        end
+    end
 	local db = (pkg_type() == "opkg") and "/usr/lib/opkg/status" or "/lib/apk/db/installed"
 	local st = fs.stat(db)
 	local key = st and (tostring(st.mtime) .. "-" .. tostring(st.size)) or ""

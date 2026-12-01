@@ -1,6 +1,6 @@
 # MU5250 原厂系统独立 OpenClash 适配
 
-维护分支：`codex/mu5250-integration`。上游跟踪 `pickrui/OpenClash` 的 **dev**，不是默认 master。2026-12-01 源码合并到 `8620645b8105f8cf03539a2ec57999dd672e37fa`、OpenClash 0.48.016；适配目标为国行 MU5250 B27。源码合并和离线测试不代表本次设备部署或重启验收。
+维护分支：`codex/mu5250-integration`。上游跟踪 `pickrui/OpenClash` 的 **dev**，不是默认 master。2026-12-02 已合并 `8620645b8105f8cf03539a2ec57999dd672e37fa`，并在国行 MU5250 B27 的现有独立安装部署 OpenClash 0.48.016 与 `alpha-oix-143772f` 六处时钟修正版。未重启整机，未进行本版冷启动整机验收。
 
 本目录保存已在原厂 OpenWrt 系统上运行的独立 LuCI/OpenClash 适配源码及离线测试。上游 LuCI 页面、订阅处理和 YAML 逻辑继续来自仓库主体；设备上的账号、密码、订阅、主机密钥、备份、日志和运行配置均不放入 Git。
 
@@ -19,6 +19,7 @@
 | `network-rules.sh` | 只拥有 `MU_OC_*` 链、路由表 7250、优先级 17250；覆盖 `br-lan` 的 Wi-Fi / USB 客户端 |
 | `managed-plugin-update.sh` | 独立适配安装的整包插件及核心升级保护，分别安装到两个上游更新脚本的私有 overlay 路径 |
 | `diagnostic-proxy.lua` | 私有 `/usr/share/openclash/mu5250-diagnostic-proxy.lua`；仅为解锁 `check` 子进程设置现有 mixed-port 代理，本地控制器请求绕过代理 |
+| `managed-version.lua` | 私有 `/usr/share/openclash/mu5250-managed-version.lua`；从本应用部署清单读取插件版本，不写原厂包数据库 |
 | `screen-network.c`, `screen-control.sh`, `screen-status-poll.sh`, `screen-network-watch.sh`, `screen-loader/` | B27 原厂屏幕“网络”页开关、真实状态和现有应用启动接入；[实现与验收](screen-network.md) |
 | `screen-start.sh`, `screen-early.init` | 幂等屏幕调度器与应用自有 S19 入口；核心和 LuCI 继续使用原 rc.local 时序 |
 
@@ -72,6 +73,7 @@ git push origin codex/mu5250-integration
 - `YAML.rb`、`ruby.sh`、订阅脚本 `openclash.sh` 及 `mu5250-upstream-init.sh` 使用同版文件；新版初始化库会调用 `cleanup_yaml_temps`，不能只更新库而保留旧 `ruby.sh`。
 - `openclash-service.sh` 为核心启动补充 `OIX_DEVICE_KEY_DIR=/etc/openclash`，与上游 CLI 和初始化库保持同一注册密钥目录。应替换 `/data/openclash/bin/openclash-service.sh`；注册身份和账号状态留在设备，不加入源码。
 - 上游初始化脚本仍仅安装为私有 `/usr/share/openclash/mu5250-upstream-init.sh`，私有 `/etc/init.d/openclash` 保持 `managed-init.sh` 包装器。服务包装器中 `apply_system_hosts` / `restore_system_hosts` 继续为空操作。
+- 独立安装没有包数据库记录，`oc_version()` 可选加载 `mu5250-managed-version.lua`，从 `/data/openclash/installed-update.json` 读取已部署的 `plugin_version`。Lua 模块的隔离环境需显式保存 `dofile`；没有适配模块或有效清单时继续使用上游包版本查询。模块与部署清单应一起更新。
 - 暂存上游整套文件后仍需在私有 overlay 保留 `managed-plugin-update.sh` 对插件及核心更新入口的保护，并保留诊断模块和 `openclash_streaming_unlock.lua` 的接入。不要执行仓库安装钩子或用上游文件覆盖这些适配入口。
 
 新核心须支持上游 `oix` CLI 的登录/注册协议，且通过 MU5250 时钟修正审查和隔离验证。部署端仍须执行 Lua 模拟测试、Ruby 语法/运行能力检查及真实登录状态、订阅、节点选择和分流验证；这些设备检查不由本地源码测试代替。
